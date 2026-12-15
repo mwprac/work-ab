@@ -7,8 +7,21 @@ using Rezerwo.Api.Infrastructure;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Authorize(Roles = "office_manager,admin"), Route("admin/rooms")]
-public sealed class AdminRoomsController(Db db) : ControllerBase
+public sealed class AdminRoomsController(Db db, WeeklyBookingCounter weeklyCounter)
+    : ControllerBase
 {
+    [HttpGet("weekly-counts")]
+    public async Task<IActionResult> WeeklyCounts([FromQuery] int? officeId)
+    {
+        if (officeId is { } requested && !AllowedOffice(requested))
+            return Forbid();
+        if (User.IsInRole("admin"))
+            return Ok(await weeklyCounter.ForActiveRooms(officeId));
+        return OwnOffice() is { } ownOffice
+            ? Ok(await weeklyCounter.ForActiveRooms(ownOffice))
+            : Forbid();
+    }
+
     [HttpPost]
     public async Task<IActionResult> Create(RoomRequest request)
     {
@@ -60,6 +73,9 @@ public sealed class AdminRoomsController(Db db) : ControllerBase
         );
         return n == 0 ? NotFound() : NoContent();
     }
+
+    private int? OwnOffice() =>
+        int.TryParse(User.FindFirst("office_id")?.Value, out var ownOffice) ? ownOffice : null;
 
     private bool AllowedOffice(int officeId) =>
         User.IsInRole("admin")

@@ -25,11 +25,11 @@ Bazuje na `.plans/REZ-101.md` (commit `5f21796`). Oryginał pozostaje bez zmian.
 
 ## Zakres
 
-Zwracaj `weekly_booking_count` jako liczbę całkowitą dla każdej sali z `GET /rooms`.
-Użyj typu `Room` dla tej trasy.
+Zwracaj tygodniową liczbę rezerwacji sal na nowej trasie `GET /admin/rooms/weekly-counts` w `AdminRoomsController` (`Authorize(Roles = "office_manager,admin")`).
+Odpowiedź: tablica `{ "room_id", "office_id", "weekly_booking_count" }` dla aktywnych sal, posortowana po `room_id`.
 Zachowaj aktywne sale bez pasujących rezerwacji. Zwracaj dla nich zero.
-Zachowaj filtr biura i filtr wyposażenia bez rozróżniania wielkości liter.
-Nie zmieniaj odpowiedzi administracyjnych, odpowiedzi o dostępności ani innych tras.
+Office manager widzi tylko sale swojego biura; administrator wszystkie. Opcjonalny `officeId`: administrator filtruje, office manager z cudzym biurem dostaje 403.
+`GET /rooms`, typ `Room`, odpowiedź o dostępności i istniejące akcje administracyjne pozostają bez zmian.
 Interfejs użytkownika, wykresy i eksporty są poza zakresem.
 
 ## Reguła tygodnia
@@ -56,19 +56,20 @@ Zlicz potwierdzone rezerwacje, których początek przypada od początku tygodnia
 
 ## Kroki implementacji
 
-1. Zmień konstruktor na `RoomsController(Db db, TimeProvider time)` i pobierz `now = time.GetUtcNow()`.
-2. W `List` rozszerz zapytanie o `JOIN offices o ON o.id=r.office_id` i kolumnę `o.time_zone`; dodaj `string time_zone` do `RoomRow` w tej samej kolejności co kolumny w `SELECT` (rekord pozycyjny mapowany przez konstruktor). Kwalifikuj kolumny aliasami, bo `id` i `name` występują w obu tabelach.
+1. Dodaj serwis `WeeklyBookingCounter(Db db, TimeProvider time)` w `Rooms/WeeklyBookingCounter.cs` i zarejestruj go jako singleton w `Program.cs`.
+2. `ForActiveRooms(int? officeId)`: pobierz aktywne sale z `JOIN offices` (`r.id`, `r.office_id`, `o.time_zone`), opcjonalnie filtrowane po biurze.
 3. Dla każdego biura z wyniku: `zone = TimeZoneInfo.FindSystemTimeZoneById(time_zone)`, `day = FinanceWeek.LocalDay(now, zone)`, `(start, end) = FinanceWeek.Bounds(day, zone)`.
 4. Przelicz `start` i `end` na UTC przez `TimeZoneInfo.ConvertTimeToUtc(..., zone)`. Jeśli `now` jest wcześniejsze niż `startUtc`, weź `FinanceWeek.Bounds(day.AddDays(-7), zone)` i przelicz ponownie.
-5. Zlicz rezerwacje `status='confirmed'` per sala dla danego biura: `starts_at_utc >= @start AND starts_at_utc < @end`, z granicami jako `DateTime` UTC (`.UtcDateTime`), tak jak w `Availability` i `BookingService`.
+5. Zlicz rezerwacje `status='confirmed'` per sala danego biura: `starts_at_utc >= @start AND starts_at_utc < @end`, z granicami jako `DateTime` UTC.
 6. Sala bez rezerwacji w wyniku zliczania dostaje `0`.
-7. Dodaj `int weekly_booking_count` do `Room` (`RoomModels.cs`) i ustaw go w `RoomsController.List`. Nie zmieniaj `Office`, `RoomRequest` ani innych typów.
+7. Dodaj rekord `RoomWeeklyCount(int room_id, int office_id, int weekly_booking_count)` w `RoomModels.cs`. `Room` bez zmian.
+8. W `AdminRoomsController` dodaj akcję `GET weekly-counts`: `officeId` spoza `AllowedOffice` daje `Forbid()`; administrator dostaje `ForActiveRooms(officeId)`, office manager `ForActiveRooms(własne biuro z claimu office_id)`.
 
 Nie używaj `OccupancyWindow.ForOffice` (tydzień od poniedziałku 00:00) ani `ISOWeek` z `BookingExportKey`: obie definicje tygodnia różnią się od reguły finansowej.
 
 ## Kryteria akceptacji
 
-- Testy HTTP w `api/tests/Rezerwo.Api.Tests/WeeklyRoomCountTests.cs` z `ApiFactory` i nagłówkiem `X-User-Id`.
+- Testy HTTP w `api/tests/Rezerwo.Api.Tests/WeeklyRoomCountTests.cs` z `ApiFactory` i nagłówkiem `X-User-Id`, na trasie `GET /admin/rooms/weekly-counts` (kryteria tygodnia sprawdzane jako administrator).
 - Ustaw zegar przez `app.Clock.AdjustTime(...)` przed pierwszym `CreateClient()`, bo seed (`Program.cs:34`) używa czasu zegara przy starcie hosta.
 - Zegar `2026-11-30T12:00:00Z` (wcześniej niż domyślne `2026-12-01T09:00:00Z` w `ApiFactory`).
 - Izolacja danych: po starcie hosta usuń rezerwacje z seeda (`DELETE FROM bookings`) przez `app.Services.GetRequiredService<Db>().Open()` i wstaw własne. Bez tego sale 1-5 mają po 4 dodatkowe rezerwacje w bieżącym tygodniu Warszawy.
@@ -82,12 +83,13 @@ Nie używaj `OccupancyWindow.ForOffice` (tydzień od poniedziałku 00:00) ani `I
 - Rezerwacja, która zaczęła się przed tygodniem i na niego nachodzi, nie jest liczona.
 - Zegar `2026-11-30T04:59:00Z` (Warszawa 05:59, poniedziałek) daje tydzień `2026-11-23T05:00:00Z` - `2026-11-30T05:00:00Z`.
 - Rezerwacja anulowana nie jest liczona. Aktywna sala bez pasujących rezerwacji ma licznik `0`.
-- Filtry `officeId` i `equipment` działają jak dotąd, drugi bez rozróżniania wielkości liter.
-- Tylko `GET /rooms` zwraca nowe pole; `GET /rooms/{id}/availability` bez zmian.
+- Filtr `officeId` na nowej trasie zawęża wynik do sal biura.
+- Dostęp: pracownik dostaje 403; brak lub nieznany `X-User-Id` daje 401, jak na innych trasach `/admin/rooms`; office manager Warszawy widzi tylko sale Warszawy, a z `officeId=2` dostaje 403; administrator widzi sale obu biur.
+- `GET /rooms` nie zawiera `weekly_booking_count` (pracownik i office manager), zgodnie z `../rezerwo-e2e/tests/api-rooms.spec.ts`; `GET /rooms/{id}/availability` bez zmian.
 - Asercje sprawdzają dokładne identyfikatory sal i ich liczniki.
 
-## Uwaga: dostęp do licznika (do potwierdzenia z właścicielem zadania)
+## Decyzja: dostęp do licznika
 
-Reguła 9 epiku REZ-100 mówi, że liczniki sali widzi tylko office manager biura sali oraz administrator, „także przy odczycie przez API”.
-`GET /rooms` (`RoomsController`) nie ma `[Authorize]` i jest dostępne dla pracowników, a ten plan zabrania zmian w odpowiedziach administracyjnych (`AdminRoomsController`, `office_manager,admin`).
-OpenWiki tego nie rozstrzyga. Decyzja należy do właściciela zadania: inna trasa, pole zależne od roli albo świadome odstępstwo od REZ-100.
+Reguła 9 epiku REZ-100: liczniki sali widzi tylko office manager biura sali oraz administrator, także przez API; pracownik ich nie widzi.
+`GET /rooms` nie ma `[Authorize]` i korzysta z niego aplikacja pracownika, więc licznik nie może się tam pojawić.
+Właściciel zadania wybrał wariant 1: osobna trasa `GET /admin/rooms/weekly-counts` w `AdminRoomsController`, który ma już `Authorize(Roles = "office_manager,admin")` i sprawdzanie biura managera (`AllowedOffice`). Szczegóły w `.plans/REZ-101-clarifications.md`.

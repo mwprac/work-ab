@@ -1,4 +1,3 @@
-using System.Data;
 using System.Text.Json;
 using Dapper;
 using Microsoft.AspNetCore.Authorization;
@@ -9,7 +8,7 @@ using Rezerwo.Finance.Weeks;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Route("rooms")]
-public class RoomsController(Db db, TimeProvider time) : ControllerBase
+public class RoomsController(Db db) : ControllerBase
 {
     [HttpGet]
     public async Task<IEnumerable<Room>> List(
@@ -19,18 +18,11 @@ public class RoomsController(Db db, TimeProvider time) : ControllerBase
     {
         await using var c = db.Open();
         var rows = await c.QueryAsync<RoomRow>(
-            "SELECT r.id,r.office_id,r.name,r.capacity,r.hourly_rate_minor,r.equipment,r.is_active,"
-                + "o.time_zone FROM rooms r JOIN offices o ON o.id=r.office_id "
-                + "WHERE (@officeId IS NULL OR r.office_id=@officeId) AND r.is_active=1",
+            "SELECT id,office_id,name,capacity,hourly_rate_minor,equipment,is_active "
+                + "FROM rooms WHERE (@officeId IS NULL OR office_id=@officeId) AND is_active=1",
             new { officeId }
         );
-        var roomRows = rows.ToList();
-        var weeklyCounts = await WeeklyBookingCounts(
-            c,
-            roomRows.Select(r => (r.office_id, r.time_zone)).Distinct(),
-            time.GetUtcNow()
-        );
-        return roomRows.Select(r => new
+        return rows.Select(r => new
             {
                 r,
                 Equipment = JsonSerializer.Deserialize<string[]>(r.equipment ?? "[]")
@@ -47,54 +39,8 @@ public class RoomsController(Db db, TimeProvider time) : ControllerBase
                 r.r.capacity,
                 r.r.hourly_rate_minor,
                 r.Equipment.Length > 0 ? r.Equipment : null,
-                r.r.is_active != 0,
-                weeklyCounts.GetValueOrDefault(r.r.id)
+                r.r.is_active != 0
             ));
-    }
-
-    private static async Task<Dictionary<int, int>> WeeklyBookingCounts(
-        IDbConnection c,
-        IEnumerable<(int office_id, string time_zone)> offices,
-        DateTimeOffset now
-    )
-    {
-        var counts = new Dictionary<int, int>();
-        foreach (var office in offices)
-        {
-            var (start, end) = CurrentFinanceWeekUtc(
-                now,
-                TimeZoneInfo.FindSystemTimeZoneById(office.time_zone)
-            );
-            var rows = await c.QueryAsync<WeeklyCountRow>(
-                "SELECT b.room_id,COUNT(*) booking_count FROM bookings b "
-                    + "JOIN rooms r ON r.id=b.room_id WHERE r.office_id=@officeId "
-                    + "AND b.status='confirmed' AND b.starts_at_utc >= @start "
-                    + "AND b.starts_at_utc < @end GROUP BY b.room_id",
-                new { officeId = office.office_id, start, end }
-            );
-            foreach (var row in rows)
-                counts[row.room_id] = row.booking_count;
-        }
-        return counts;
-    }
-
-    private static (DateTime Start, DateTime End) CurrentFinanceWeekUtc(
-        DateTimeOffset now,
-        TimeZoneInfo zone
-    )
-    {
-        var day = FinanceWeek.LocalDay(now, zone);
-        var week = FinanceWeekUtc(day, zone);
-        return now.UtcDateTime < week.Start ? FinanceWeekUtc(day.AddDays(-7), zone) : week;
-    }
-
-    private static (DateTime Start, DateTime End) FinanceWeekUtc(DateOnly day, TimeZoneInfo zone)
-    {
-        var (start, end) = FinanceWeek.Bounds(day, zone);
-        return (
-            TimeZoneInfo.ConvertTimeToUtc(start, zone),
-            TimeZoneInfo.ConvertTimeToUtc(end, zone)
-        );
     }
 
     [HttpGet("{id:int}/availability")]
@@ -136,8 +82,5 @@ file sealed record RoomRow(
     int capacity,
     int hourly_rate_minor,
     string? equipment,
-    int is_active,
-    string time_zone
+    int is_active
 );
-
-file sealed record WeeklyCountRow(int room_id, int booking_count);
